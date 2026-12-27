@@ -21,7 +21,6 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::behavior::kurbo::Point;
-use craft::draw::ui::transform::Interpolation;
 use craft::imaging::ui::transform_preview::{PreviewMap, PreviewMesh, PreviewTextures, StylePlan, StyledContent, StyledPreview, StyledSource, resample};
 use craft::ui::canvas::PixelRect;
 use egui::ColorImage;
@@ -236,7 +235,7 @@ impl<'a> InPlaceSource<'a> {
                 return None;
             }
             unfiltered = &[];
-            let nearest = t.session.interpolation() == Interpolation::NearestNeighbor;
+            let nearest = super::draw::preview_nearest(app, t);
             let mesh = |w: &SessionWarp, frame| Place::Mesh(PreviewMap::mesh(&w.mesh, frame).build(1.0, [1.0, 1.0]));
             // As the box draws the texels on their own (`draw::show_preview`).
             let (place, textures, warped) = if let Some(w) = t.session.warp() {
@@ -262,7 +261,7 @@ impl<'a> InPlaceSource<'a> {
             let masked = warped && !matches!(layer.content, LayerContent::Raster(_));
             (Change::Moved { textures, place, nearest, masked, columns }, false)
         } else {
-            let nearest = t.session.interpolation() == Interpolation::NearestNeighbor;
+            let nearest = super::draw::preview_nearest(app, t);
             nearest.hash(&mut hasher);
             let mut key = hasher.clone();
             quad.map(|p| p.map(f64::to_bits)).hash(&mut key);
@@ -468,9 +467,22 @@ fn box_map(t: &FreeTransform) -> Option<([f64; 4], [[f64; 2]; 4])> {
 }
 
 /// Whether the moving pixels of layer `id` have to be composited in the layer's place: under a layer that
-/// blends with them (#27067), or in a clipping group that blends (#27073).
+/// blends with them (#27067), in a clipping group that blends (#27073), or lifted out of a layer with a look
+/// ([`lifts_with_look`], #29365).
 pub(super) fn needed(doc: &Document, id: LayerId) -> bool {
-    super::has_uncovered_over(doc, id) || super::clip::blends(doc, id)
+    super::has_uncovered_over(doc, id) || super::clip::blends(doc, id) || lifts_with_look(doc, id)
+}
+
+/// Whether a selection lifts pixels out of layer `id` (as the box does, [`super::preview::prepare_layer`]) and the
+/// layer lays an opacity, a fill or a style on them. The commit joins the moved pixels and what stays and applies
+/// that look once; drawn over what stays with the look, the moved pixels would show it twice where they overlap.
+pub(super) fn lifts_with_look(doc: &Document, id: LayerId) -> bool {
+    doc.selection.is_some()
+        && doc.layer(id).is_some_and(|l| {
+            l.surface().is_some()
+                && !photocraft_engine::transform_cmds::moves_whole(l)
+                && (l.opacity * l.fill_opacity < 1.0 || photocraft_compose::effects::has_effects(l))
+        })
 }
 
 /// The whole step a document can be reduced by for a composite of `scale` work pixels per document pixel.
