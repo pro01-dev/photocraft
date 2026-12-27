@@ -111,7 +111,7 @@ pub fn copy_row(s: &mut Session, row: usize, name: Option<&str>) -> Result<Value
     };
     reidentify_copied_layers(&mut doc);
     let name = doc.name.clone();
-    let index = s.add_document(doc, None);
+    let index = s.add_unsaved_document(doc);
     Ok(json!({ "document": index, "name": name }))
 }
 
@@ -188,11 +188,13 @@ fn select_snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let snap = s.active().and_then(|st| st.snapshots().get(i).cloned()).ok_or(EngineError::NoDocument)?;
     s.edit(&snap.name, |doc, active| {
-        // Keep the identity (colour state, views and caches are keyed by it) and the tab name.
-        let (id, name) = (doc.id, doc.name.clone());
+        // Keep the identity (colour state, views and caches are keyed by it), the tab name and what
+        // the document's file holds (#28449).
+        let (id, name, merged) = (doc.id, doc.name.clone(), doc.file_encoding.psd_merged_image);
         *doc = (*snap.doc).clone();
         doc.id = id;
         doc.name = name;
+        doc.file_encoding.psd_merged_image = merged;
         *active = snap.layers.active.filter(|l| doc.layer(*l).is_some()).or_else(|| doc.top_layer());
         Ok(())
     })?;
