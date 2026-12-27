@@ -256,8 +256,10 @@ pub struct SaveParams {
     /// PSD/PSB: write the real merged image (Photoshop's Maximize Compatibility). false writes
     /// Photoshop's white placeholder instead: a smaller file and a faster save, but readers that
     /// show only the merged image see white. Bitmap, Indexed Color and Duotone documents still
-    /// write the real image. Unset: the real image (in bridge mode, the app's
-    /// Preferences › File Handling decides).
+    /// write the real image. Unset: the real image (in bridge mode, `doc_save` without `path`
+    /// keeps the merged image the document's PSD has or lacks, and the app's
+    /// Preferences › File Handling decides only for a save with a `path`, a PSB, or a PSD whose
+    /// state is unknown).
     #[serde(default, rename = "maximizeCompatibility")]
     pub maximize_compatibility: Option<bool>,
     #[serde(default)]
@@ -460,7 +462,12 @@ pub struct UiSetParams {
     /// zoom of its browser), toolbarColumns (1 up to the toolbar's cells, its width in tool columns), recentView
     /// ("grid" or "list", the Home screen's recent files), pathSelectLayers ("active" or "all", the Path
     /// Selection tool's Select: choice) and toolPresetPicker (true opens the tool preset picker under
-    /// the options bar's tool icon, false closes it; `ui.inspect` reports it). Other fields are an error.
+    /// the options bar's tool icon, false closes it; `ui.inspect` reports it). true is refused while
+    /// the options bar is off, the Home screen is up, a drawn or changed crop is pending, text is being
+    /// typed or a transform box is open: commit or cancel that edit first. The edit is checked as it
+    /// is before the request, so a patch that also selects another tool (which would end a pending
+    /// crop) is refused too and applies nothing: send the tool in one call, then true in the next.
+    /// Other fields are an error.
     pub fields: Value,
 }
 
