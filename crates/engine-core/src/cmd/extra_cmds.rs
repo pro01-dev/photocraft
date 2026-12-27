@@ -295,6 +295,30 @@ fn equalize(s: &mut Session, p: &Value) -> Result<Value> {
     if crate::adjust_cmds::adjust_as_smart_filter(s, "equalize", "Equalize", p)? {
         return Ok(Value::Null);
     }
+    if crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Mask {
+        let id = layer_param(s, p)?;
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        let mask = crate::channel_cmds::read_target_surface(doc, Some(id), p)?;
+        let area = doc.selection.as_ref().map_or(doc.bounds(), |sel| sel.content_bounds().intersect(&doc.bounds()));
+        // Check the same covered brightness bins as Equalize before opening an edit.
+        let mut first = None;
+        let mut varied = false;
+        'rows: for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                if doc.selection.as_ref().is_some_and(|sel| sel.sample_channel(x, y, 0) <= 0.0) {
+                    continue;
+                }
+                let gray = (mask.sample_channel(x, y, 0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                if *first.get_or_insert(gray) != gray {
+                    varied = true;
+                    break 'rows;
+                }
+            }
+        }
+        if first.is_some() && !varied {
+            return Err(EngineError::Other("The mask has only one brightness value.".into()));
+        }
+    }
     map_pixels_in(s, "Equalize", p, whole, |_, px, cover| equalize_pixels(px, cover))
 }
 
@@ -393,6 +417,7 @@ pub(crate) fn admit_transform_preset(s: &Session, id: &str, p: &Value) -> Result
 /// limiting the transform it is the selection's own bounds, as in Photoshop, so Select All
 /// mirrors across the canvas (#6928); otherwise the content's bounds.
 fn transform_preset(s: &mut Session, p: &Value, kind: &str) -> Result<Value> {
+    let place = crate::edit_cmds::next_transform_place(s);
     // A targeted vector mask turns its own path, not the layer's pixels (and whether or not the
     // mask is linked): reuse `path.transform` for its geometry and History step.
     if let Some((id, [x0, y0, x1, y1])) = targeted_vector_mask(s, p)? {
@@ -456,6 +481,12 @@ fn transform_preset(s: &mut Session, p: &Value, kind: &str) -> Result<Value> {
             "flipVertical" => FLIP_VERTICAL,
             _ => ROTATE,
         });
+        let turned = s.execute("edit.transform", params.clone())?;
+        // Again would take a targeted colour channel for the whole layer.
+        if matches!(crate::color_channels::target(s, p), Ok(None)) {
+            crate::edit_cmds::remember_preset_transform(s, place, format!("edit.transform.{kind}"), params);
+        }
+        return Ok(turned);
     }
     s.execute("edit.transform", params)
 }
@@ -475,8 +506,8 @@ fn can_reselect(s: &Session) -> std::result::Result<(), String> {
     reselect_target(s).map(|_| ()).ok_or_else(|| "there is no selection to restore".into())
 }
 
-/// Edit › Paste Special › Paste Into (or Outside): the clipboard centred on the selection, not
-/// clamped to the canvas, as a new layer masked to the selection (or its inverse), or into the
+/// Edit › Paste Special › Paste Into (or Outside): the clipboard centred on the selection and kept
+/// on the canvas like a paste, as a new layer masked to the selection (or its inverse), or into the
 /// targeted mask or channel. One history step.
 fn paste_into(s: &mut Session, p: &Value, outside: bool) -> Result<Value> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
@@ -495,7 +526,8 @@ fn paste_into(s: &mut Session, p: &Value, outside: bool) -> Result<Value> {
         selection
     };
     let label = if outside { "Paste Outside" } else { "Paste Into" };
-    // Centred on the selection, even where that runs off the canvas (not clamped like a paste).
+    // Centred on the selection, even where that runs off the canvas; a new layer's pixels are kept
+    // on it below.
     let mut params = json!({"center": [(b.x0 + b.x1) as f64 / 2.0, (b.y0 + b.y1) as f64 / 2.0], "clampToCanvas": false});
     if let Some(c) = p.get("center") {
         params["center"] = c.clone();
@@ -528,6 +560,14 @@ fn paste_into(s: &mut Session, p: &Value, outside: bool) -> Result<Value> {
     // Whole copied layers are pasted by `paste_layers`, which names some of them "Duplicate Layer" (#29650).
     let whole_layers =
         s.clipboard.as_ref().is_some_and(|clip| clip.layers.is_some()) && s.active().is_some_and(|d| crate::layer_copy_cmds::layered(d.doc.mode));
+    // The new layer's pixels stay on the canvas, as a paste's do (#29682). Not around an explicit
+    // `center` or in a document with artboards, where `edit.paste` would move them between boards.
+    if p.get("center").is_none()
+        && !d.doc.has_artboards()
+        && let Some(params) = params.as_object_mut()
+    {
+        params.remove("clampToCanvas");
+    }
     let key = step_key(s, "pasteInto");
     params["coalesce"] = json!(key);
     params["target"] = json!("pixels");
@@ -550,6 +590,14 @@ fn paste_into(s: &mut Session, p: &Value, outside: bool) -> Result<Value> {
         st.history.set_current_label(if whole_layers { "Paste" } else { label });
     }
     Ok(r)
+}
+
+fn reveal_all_enabled(s: &Session) -> std::result::Result<(), String> {
+    let doc = &s.active().ok_or("no document open")?.doc;
+    if doc.layers.len() == 1 && doc.background().is_some() {
+        return Err("the Background is the only layer".into());
+    }
+    Ok(())
 }
 
 /// The canvas grown to every layer's pixels: Image › Reveal All's new canvas, and what the Crop
@@ -885,9 +933,13 @@ pub fn background_to_layer(doc: &mut photocraft_doc::Document, id: photocraft_do
 
 fn toggle_mask(s: &mut Session, p: &Value, key: &str) -> Result<Value> {
     let id = layer_param(s, p)?;
-    // A call that says the direction (the Layers panel's ⇧-click and chain) is named by it, as in Photoshop
-    // (#16786); a plain toggle (Layer › Layer Mask) keeps its two-way name.
-    let label = match (key, p.get(key).and_then(Value::as_bool)) {
+    // The step is named by the way it goes, as in Photoshop: a call that says the direction (the Layers panel's
+    // ⇧-click and chain, #16786) by that, a plain toggle (Layer › Layer Mask) by what it does to the mask (#30529).
+    let to = p.get(key).and_then(Value::as_bool).or_else(|| {
+        let m = s.active()?.doc.layer(id)?.mask.as_ref()?;
+        Some(!if key == "enabled" { m.enabled } else { m.linked })
+    });
+    let label = match (key, to) {
         ("enabled", Some(true)) => "Enable Layer Mask",
         ("enabled", Some(false)) => "Disable Layer Mask",
         ("enabled", None) => "Enable/Disable Layer Mask",
@@ -900,7 +952,7 @@ fn toggle_mask(s: &mut Session, p: &Value, key: &str) -> Result<Value> {
         let anchor = crate::pattern_cmds::fill_anchor(doc, id);
         let m = doc.layer_mut(id).and_then(|l| l.mask.as_mut()).ok_or(EngineError::Other("the layer has no layer mask".into()))?;
         let slot = if key == "enabled" { &mut m.enabled } else { &mut m.linked };
-        *slot = p.get(key).and_then(Value::as_bool).unwrap_or(!*slot);
+        *slot = to.unwrap_or(!*slot);
         let v = *slot;
         crate::pattern_cmds::keep_tiles_in_place(doc, id, anchor);
         Ok(v)
@@ -1463,7 +1515,7 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::adjust_cmds::has_adjustable,
             equalize
         ),
-        spec!("image.revealAll", "Reveal All", &["Image"], None, "{}", has_doc, |s, _| {
+        spec!("image.revealAll", "Reveal All", &["Image"], None, "{}", reveal_all_enabled, |s, _| {
             let d = s.active().ok_or(EngineError::NoDocument)?;
             let all = reveal_all_bounds(&d.doc);
             if all == d.doc.bounds() {
@@ -1741,6 +1793,10 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod delete_empty_locked_tests;
+
+#[cfg(test)]
+#[path = "equalize_adjustment_mask_tests.rs"]
+mod equalize_adjustment_mask_tests;
 #[cfg(test)]
 #[path = "layer_from_background_modes_tests.rs"]
 mod layer_from_background_modes_tests;
@@ -1774,6 +1830,10 @@ mod edit_paste_into_active_layer_tests;
 mod layer_from_background_dialog_tests;
 
 #[cfg(test)]
+#[path = "edit_paste_into_canvas_edge_tests.rs"]
+mod edit_paste_into_canvas_edge_tests;
+
+#[cfg(test)]
 #[path = "layer_show_only_history_name_tests.rs"]
 mod layer_show_only_history_name_tests;
 
@@ -1782,5 +1842,13 @@ mod layer_show_only_history_name_tests;
 mod layer_from_background_greyed_mode_tests;
 
 #[cfg(test)]
+#[path = "reveal_all_enabled_tests.rs"]
+mod reveal_all_enabled_tests;
+
+#[cfg(test)]
 #[path = "paste_style_resolution_tests.rs"]
 mod paste_style_resolution_tests;
+
+#[cfg(test)]
+#[path = "reveal_all_fill_tests.rs"]
+mod reveal_all_fill_tests;

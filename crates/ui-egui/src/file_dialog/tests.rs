@@ -1751,6 +1751,32 @@ fn a_scripted_quality_survives_the_changed_on_disk_prompt() {
     assert_eq!(app.session.journal.last(), Some(&("file.save".to_string(), json!({"quality": 5}))));
 }
 
+/// #28449: so does an answer about a PSD's merged image, which Replace writes instead of the file's own choice.
+#[test]
+fn a_scripted_merged_image_answer_survives_the_changed_on_disk_prompt() {
+    let path = "/pics/a.psd";
+    for own in [true, false] {
+        let (mut app, _files, written) = app();
+        let ctx = app.ctx().clone();
+        let asked: Rc<RefCell<Vec<bool>>> = Rc::default();
+        let seen = asked.clone();
+        app.services.export = Some(Box::new(move |_: &photocraft_doc::Document, _: &str, s: &crate::ExportSettings| {
+            seen.borrow_mut().push(s.psd_maximize_compatibility);
+            Ok((b"out".to_vec(), Vec::new()))
+        }));
+        let disk = on_disk(&mut app);
+        changed_by_another_app(&disk, path);
+        app.opened_from(path);
+        app.run("layer.new.layer", json!({})).unwrap();
+        app.session.active_mut().unwrap().note_merged_image(path, own);
+        changed_by_another_app(&disk, path);
+        menus::invoke(&mut app, &ctx, "file.save", json!({"maximizeCompatibility": !own})).unwrap();
+        let id = disk_prompt(&app).expect("Save asks first");
+        crate::dialogs::confirm(&mut app, &ctx, id).unwrap();
+        assert_eq!((written.borrow().as_slice(), asked.borrow().as_slice()), (&[path.to_string()][..], &[!own][..]));
+    }
+}
+
 /// File › Save a Copy suggests "<name> copy", and with Preferences › File Handling › Do not
 /// append "copy" to filename when saving a copy, the document's own name, as in Photoshop
 /// (#8080). The preference goes through `prefs.set` like the Preferences dialog's checkbox.
@@ -1855,6 +1881,18 @@ fn export_start_dir_prefers_an_existing_remembered_folder() {
     assert_eq!(export_start_dir(Some(""), doc.clone(), all_exist), doc);
     assert_eq!(export_start_dir(None, None, all_exist), None);
     assert_eq!(export_start_dir(Some("/renders"), None, none_exist), None);
+}
+
+/// A start folder on a server that is off holds up its dialog only for the limit.
+#[test]
+fn a_folder_that_does_not_answer_counts_as_gone() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let exists = answers_yes_within(std::time::Duration::from_millis(10), move || {
+        let _ = released.recv_timeout(std::time::Duration::from_secs(5));
+        true
+    });
+    assert!(!exists, "the check waited for the answer");
+    drop(release);
 }
 
 /// #10192: exports start in the last successfully exported folder, across documents; a failed or
