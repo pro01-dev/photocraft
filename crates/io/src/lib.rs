@@ -118,7 +118,7 @@ pub use pdf_import::page_count as pdf_page_count;
 // Re-exported for the `flat_open_bench` example, which times the tile-building phase of a flat open.
 #[doc(hidden)]
 pub use flat::image_to_document;
-pub use psd_export::{PsdExportOptions, document_to_psd, document_to_psd_with};
+pub use psd_export::{PsdExportOptions, document_to_psd, document_to_psd_with, psd_always_has_merged_image};
 pub use psd_import::{psd_to_document, psd_to_document_with};
 
 /// Errors from import/export.
@@ -1792,6 +1792,9 @@ pub fn merged_composite(file: &PsdFile) -> Result<Vec<[f32; 4]>, IoError> {
     let cmyk = photocraft_compose::cmyk_space(&doc);
     Ok(photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || photocraft_compose::surface_to_buffer(s, doc.bounds()).into_px()))
 }
+
+#[cfg(test)]
+mod character_styles_empty_round_trip_tests;
 
 #[cfg(test)]
 mod tests {
