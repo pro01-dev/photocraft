@@ -66,19 +66,51 @@ fn document_to_psd_sized_with_patterns(
     size_limit: u64,
     patterns: Option<&[photocraft_doc::PsdGlobalBlock]>,
 ) -> Result<(PsdFile, Vec<String>), crate::IoError> {
+    let (file, mut warnings, layered) = document_to_psd_by_mode(doc, opts, depth, ctl, size_limit, patterns)?;
+    warnings.extend(crate::text_styles_map::unsaved_style_warnings(doc, layered));
+    Ok((file, warnings))
+}
+
+/// The PSD model of `doc`, its warnings, and whether it has a layer section (the Indexed, Bitmap
+/// and Multichannel writers have none, so they write no type layers).
+fn document_to_psd_by_mode(
+    doc: &Document,
+    opts: &PsdExportOptions,
+    depth: u32,
+    ctl: &Interrupt,
+    size_limit: u64,
+    patterns: Option<&[photocraft_doc::PsdGlobalBlock]>,
+) -> Result<(PsdFile, Vec<String>, bool), crate::IoError> {
     let layerless_limit = opts.size_limit_psb.then_some(size_limit);
     if doc.mode == ColorMode::Multichannel {
-        return crate::multichannel_map::document_to_psd(doc, opts.force_psb, layerless_limit, patterns);
+        let (file, warnings) = crate::multichannel_map::document_to_psd(doc, opts.force_psb, layerless_limit, patterns)?;
+        return Ok((file, warnings, false));
     }
     if let Some(mut file) = crate::palette_map::document_to_psd(doc, opts.force_psb, layerless_limit, patterns)? {
         // An Indexed document's RGB profile is written there too; Include ICC Profile off leaves it out.
         if !opts.embed_icc {
             file.0.resources.retain(|r| r.id != ids::ICC_PROFILE);
         }
-        return Ok(file);
+        return Ok((file.0, file.1, false));
     }
     let fmt = doc.pixel_format();
-    export_supported_document(doc, opts, depth, ctl, fmt, size_limit, patterns)
+    let (file, warnings) = export_supported_document(doc, opts, depth, ctl, fmt, size_limit, patterns)?;
+    Ok((file, warnings, true))
+}
+
+/// The Duotone a PSD of `doc` is written with. Photoshop has only 8-bit Duotone: it refuses to open a 16-bit one.
+fn written_duotone(doc: &Document) -> Option<&photocraft_doc::Duotone> {
+    let fmt = doc.pixel_format();
+    doc.duotone.as_ref().filter(|d| !d.inks.is_empty() && doc.mode == ColorMode::Duotone && fmt.mode == ColorMode::Grayscale && fmt.sample == SampleType::U8)
+}
+
+/// Whether a PSD of `doc` holds the real merged image even when the save asks for a placeholder
+/// ([`PsdExportOptions::maximize_compatibility`] off): a Duotone needs it, and a file without layers holds nothing else.
+pub fn psd_always_has_merged_image(doc: &Document) -> bool {
+    doc.mode == ColorMode::Multichannel
+        || crate::palette_map::is_written(doc)
+        || written_duotone(doc).is_some()
+        || doc.layers.iter().all(|l| matches!(l.content, LayerContent::Filter(_)))
 }
 
 fn export_supported_document(
@@ -91,13 +123,8 @@ fn export_supported_document(
     patterns: Option<&[photocraft_doc::PsdGlobalBlock]>,
 ) -> Result<(PsdFile, Vec<String>), crate::IoError> {
     // A Duotone is written over its grey plate with its inks: the block it was imported with,
-    // verbatim, while the inks are unedited, else one made from them (`duotone_map`). Photoshop
-    // has only 8-bit Duotone: it refuses to open a 16-bit one.
-    let duotone_inks: Option<Vec<u8>> = doc
-        .duotone
-        .as_ref()
-        .filter(|d| !d.inks.is_empty() && doc.mode == ColorMode::Duotone && fmt.mode == ColorMode::Grayscale && fmt.sample == SampleType::U8)
-        .map(|d| d.psd_raw.as_deref().map_or_else(|| crate::duotone_map::write(d), <[u8]>::to_vec));
+    // verbatim, while the inks are unedited, else one made from them (`duotone_map`).
+    let duotone_inks: Option<Vec<u8>> = written_duotone(doc).map(|d| d.psd_raw.as_deref().map_or_else(|| crate::duotone_map::write(d), <[u8]>::to_vec));
     let sample = fmt.sample;
     let cc = fmt.mode.color_channels();
     let big = doc.size.width > 30_000 || doc.size.height > 30_000;
@@ -218,12 +245,31 @@ fn export_supported_document(
     // positions/extras), a layer is Optical (#1348), or a layer carries stylistic sets / other
     // Txt2-only features (#10308).
     // A restyle that would lose a style's fill colour is refused: the file's own block stays as it
-    // was, and the export says so.
+    // was, with the hyphenation settings brought up to date, and the export says so.
+    // A layer whose hyphenation settings the block cannot take (its paragraph runs are too large or
+    // too many to split) is written without them; the other layers' objects are written as usual.
+    let hyphenation_warning = |refused: usize| {
+        format!(
+            "the hyphenation settings of {refused} type layer(s) were not written to the file's text block (no object for the layer, or its paragraph runs are too large or too many to split): capitalized words may hyphenate again on reopen"
+        )
+    };
     let txt2 = (previous.is_some() || photocraft_text::psd::needs_txt2(&text_layers)).then(|| {
-        photocraft_text::psd::build_txt2_at(&text_layers, previous.as_deref(), ex.dpi).unwrap_or_else(|e| {
-            ex.warnings.push(format!("type styles were not updated in the file's text block: {e}"));
-            previous.clone().unwrap_or_default()
-        })
+        match photocraft_text::psd::build_txt2_counting(&text_layers, previous.as_deref(), ex.dpi) {
+            Ok((block, refused)) => {
+                if refused > 0 {
+                    ex.warnings.push(hyphenation_warning(refused));
+                }
+                block
+            }
+            Err(e) => {
+                ex.warnings.push(format!("type styles were not updated in the file's text block: {e}"));
+                let (block, refused) = photocraft_text::psd::keep_txt2_counting(&text_layers, previous.as_deref());
+                if refused > 0 {
+                    ex.warnings.push(hyphenation_warning(refused));
+                }
+                block
+            }
+        }
     });
     // Only add a names-only block to layered PSD/PSB saves with Maximize Compatibility on.
     // Layered TIFF embeds this model with size-based PSB promotion turned off.
@@ -451,7 +497,8 @@ fn append_extra_channels<'a>(
     sample: SampleType,
 ) -> (Vec<&'a photocraft_doc::AlphaChannel>, Option<u16>) {
     let cc = ex.cc;
-    let max_extra = 56 - cc - usize::from(has_alpha);
+    // The merged transparency is stored beside a document's channels and takes none of their room (#29077).
+    let max_extra = photocraft_doc::MAX_CHANNELS.saturating_sub(cc);
     if doc.channels.len() > max_extra {
         ex.warnings.push(format!("only {max_extra} alpha channels fit in PSD; the rest were dropped"));
     }
